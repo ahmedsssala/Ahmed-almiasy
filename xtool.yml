@@ -1,0 +1,15 @@
+version: 1
+product: Mawj
+bundleID: com.mawj.app
+infoPath: Mawj/Info.plist
+iconPath: AppIcon.png
+resources:
+  - Mawj/PrivacyInfo.xcprivacy
+  - Mawj/Resources/mawj_worker
+  - Mawj/Resources/packages
+  - Mawj/Resources/Licenses
+extensions:
+  - product: MawjShare
+    infoPath: MawjShare/Info.plist
+  - product: MawjLiveActivity
+    infoPath: MawjLiveActivity/Widget/Info.plist

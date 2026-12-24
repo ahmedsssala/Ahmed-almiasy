@@ -1,0 +1,47 @@
+"""Verify all bundled yt-dlp package files match the pinned upstream wheel."""
+from pathlib import Path
+import hashlib
+import json
+import os
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def pinned_wheel():
+    """The pinned version and its checked upstream wheel."""
+    manifest = json.loads((ROOT / 'Dependencies/python-packages.json').read_text())['yt-dlp']
+    cache = Path(os.environ.get('MAWJ_DEPENDENCY_CACHE', '/tmp/mawj-dependencies'))
+    wheel = cache / f'yt-dlp-{manifest["version"]}.whl'
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == manifest['sha256'], 'Wrong upstream wheel'
+    return manifest['version'], wheel
+
+
+def verify():
+    version, wheel = pinned_wheel()
+    package = ROOT / 'Mawj/Resources/packages'
+    with zipfile.ZipFile(wheel) as archive:
+        expected = {name for name in archive.namelist() if name.startswith('yt_dlp/') and not name.endswith('/')}
+        actual = {p.relative_to(package).as_posix() for p in (package / 'yt_dlp').rglob('*')
+                  if p.is_file() and '__pycache__' not in p.parts}
+        assert actual == expected, 'Bundled yt-dlp file set differs from upstream'
+        for name in expected:
+            assert (package / name).read_bytes() == archive.read(name), f'Modified upstream file: {name}'
+    print(f'yt-dlp {version}: {len(expected)} upstream files verified unchanged.')
+
+
+def verify_ipa(path):
+    version, wheel = pinned_wheel()
+    base = 'Payload/Mawj.app/packages/'
+    with zipfile.ZipFile(wheel) as upstream, zipfile.ZipFile(path) as ipa:
+        expected = {n for n in upstream.namelist() if n.startswith('yt_dlp/') and not n.endswith('/')}
+        actual = {n.removeprefix(base) for n in ipa.namelist()
+                  if n.startswith(base + 'yt_dlp/') and not n.endswith('/')}
+        assert actual == expected, 'IPA yt-dlp package differs from upstream'
+        for name in expected:
+            assert ipa.read(base + name) == upstream.read(name), f'IPA modified yt-dlp: {name}'
+    print(f'IPA yt-dlp {version}: all {len(expected)} upstream files unchanged.')
+
+
+if __name__ == '__main__':
+    verify()

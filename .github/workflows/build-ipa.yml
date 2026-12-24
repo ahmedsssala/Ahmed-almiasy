@@ -1,0 +1,91 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mawj-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MAWJ_VARIANT: modern
+      MAWJ_DEPENDENCY_CACHE: ${{ github.workspace }}/.cache/dependencies
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Xcode 26
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app
+          if [ -d /Applications/Xcode_26.6.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app
+          elif [ -d /Applications/Xcode_26.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.app
+          else
+            XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$XCODE26" ]; then
+              sudo xcode-select -s "$XCODE26"
+            fi
+          fi
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+          xcodebuild -version | grep -E 'Xcode 26'
+      - name: Cache pinned dependency archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MAWJ_DEPENDENCY_CACHE }}
+          key: mawj-runtime-v1-${{ hashFiles('Scripts/Prepare.py', 'Dependencies/python-packages.json') }}
+      - name: Restore pinned runtimes
+        run: python3 Scripts/Prepare.py
+      - name: Verify bundled yt-dlp
+        run: python3 Scripts/VerifyYtDlp.py
+      - name: Run unit tests
+        run: |
+          swift test --package-path Core
+          python3 -m unittest discover -s Tests
+      - name: Render native icon
+        run: python3 Scripts/AppIcon.py --compile --output xtool/native-icon
+      - name: Build and audit unsigned IPA
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p xtool
+          python3 Scripts/Build.py --icon-assets xtool/native-icon --require-adaptive-icon 2>&1 | tee xtool/build.log
+          python3 Scripts/VerifyIPA.py Mawj.ipa --require-adaptive-icon
+      - name: Name IPA
+        shell: bash
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Mawj/Info.plist)
+          NAME="Mawj-$VERSION-ios26+.ipa"
+          mkdir -p dist && cp Mawj.ipa "dist/$NAME"
+          echo "IPA_NAME=$NAME" >> "$GITHUB_ENV"
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mawj-ios26+.ipa
+          path: dist/${{ env.IPA_NAME }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-modern
+          path: xtool/build.log
+          if-no-files-found: ignore
+          retention-days: 14

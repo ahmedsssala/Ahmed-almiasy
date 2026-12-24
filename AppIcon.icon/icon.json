@@ -1,0 +1,92 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.02745,0.16471,0.43137,1.00000",
+      "srgb:0.16471,0.78431,0.84706,1.00000"
+    ]
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.01569,0.09020,0.25098,1.00000",
+          "srgb:0.04706,0.43137,0.56078,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "tinted",
+      "value": "automatic"
+    }
+  ],
+  "groups": [
+    {
+      "name": "Crystal wave",
+      "layers": [
+        {
+          "name": "Wave",
+          "image-name": "Wave.svg",
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.85000,0.96000,1.00000,0.92000",
+              "srgb:0.25000,0.72000,0.92000,0.78000"
+            ]
+          },
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-gray:1.00000,0.85000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.18
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.28
+      }
+    },
+    {
+      "name": "Download arrow",
+      "layers": [
+        {
+          "name": "Arrow",
+          "image-name": "Arrow.svg",
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.93000,0.98000,1.00000,1.00000",
+              "srgb:0.45000,0.86000,0.96000,1.00000"
+            ]
+          },
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "extended-gray:1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.12
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.16
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

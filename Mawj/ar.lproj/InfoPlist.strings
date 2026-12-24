@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "موج";
+"NSFaceIDUsageDescription" = "استخدم Face ID لفتح قفل موج والتحقق من هويتك عند إعادة تعيين رمز التطبيق.";
+"NSPhotoLibraryAddUsageDescription" = "احفظ الصور أو الفيديوهات في مكتبة الصور عند اختيار حفظ من ورقة المشاركة.";
+"NSLocalNetworkUsageDescription" = "نزّل الوسائط من روابط على شبكتك المحلية.";

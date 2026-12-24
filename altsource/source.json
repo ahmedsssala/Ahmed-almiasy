@@ -1,0 +1,36 @@
+{
+  "name": "Mawj",
+  "identifier": "com.mawj.source",
+  "subtitle": "Download video, audio and photos",
+  "description": "Mawj is a native bilingual media downloader for iOS, powered by yt-dlp, FFmpeg and gallery-dl.",
+  "iconURL": "https://raw.githubusercontent.com/ahmedsssala/Ahmed-almiasy/main/docs/app-icon.png",
+  "website": "https://github.com/ahmedsssala/Ahmed-almiasy",
+  "tintColor": "0D8CC7",
+  "apps": [
+    {
+      "name": "Mawj",
+      "bundleIdentifier": "com.mawj.app",
+      "developerName": "Mawj",
+      "subtitle": "Download video, audio and photos",
+      "localizedDescription": "Mawj is a native media downloader for iOS 26, powered by yt-dlp, FFmpeg and gallery-dl.\n\n• Paste a link, choose video or audio, pick the quality and save the file.\n• Share links to Mawj from any app.\n• Arabic and English interface with right-to-left layout.\n• Lock the app with a passcode or Face ID.\n\nMawj doesn't host or provide any content. Downloads come from the links you provide. Requires iOS 26 or later.",
+      "iconURL": "https://raw.githubusercontent.com/ahmedsssala/Ahmed-almiasy/main/docs/app-icon.png",
+      "tintColor": "0D8CC7",
+      "category": "utilities",
+      "version": "0.1.6",
+      "versionDate": "2026-12-24",
+      "versionDescription": "Mawj bilingual iOS 26 Liquid Glass build.",
+      "downloadURL": "https://github.com/ahmedsssala/Ahmed-almiasy/releases/latest",
+      "size": 0,
+      "minOSVersion": "26.0",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSFaceIDUsageDescription": "Use Face ID to unlock Mawj and verify your identity when resetting your app PIN.",
+          "NSLocalNetworkUsageDescription": "Download media from links on your local network.",
+          "NSPhotoLibraryAddUsageDescription": "Save photos or videos to your photo library when you choose Save from the share sheet."
+        }
+      }
+    }
+  ],
+  "news": []
+}

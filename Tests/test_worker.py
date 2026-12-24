@@ -1,0 +1,437 @@
+"""Unit tests for the pure helpers in the bundled Python worker package.
+
+Run after `python3 Scripts/Prepare.py`:  python3 -m unittest discover -s Tests
+"""
+import http.server
+import json
+import random
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+RESOURCES = Path(__file__).resolve().parent.parent / 'Mawj' / 'Resources'
+sys.path[:0] = [str(RESOURCES), str(RESOURCES / 'packages')]
+# The native bridge exists only inside the app. Long-running helpers poll it for cancellation.
+native = types.ModuleType('mawj_native')
+native.cancelled = lambda context=None: False
+native.checkpoint = lambda context=None: False
+sys.modules.setdefault('mawj_native', native)
+
+import mawj_worker  # noqa: E402
+from mawj_worker import formats, gallery, runtime, social, sponsorblock, subtitles, urls  # noqa: E402
+
+
+class PrewarmTests(unittest.TestCase):
+    def test_prewarm_replies_with_an_empty_result_and_loads_the_engine(self):
+        self.assertEqual(mawj_worker.prewarm('{}'), '{}')
+        self.assertIn('gallery_dl.extractor', sys.modules)
+
+
+class SubtitleTests(unittest.TestCase):
+    def test_parses_webvtt_and_srt_timestamps(self):
+        content = 'WEBVTT\n\n00:01.000 --> 00:02.500\nHello\n\n01:00:01,000 --> 01:00:02,000\nBye\n'
+        cues = subtitles.parse_subtitle_cues(content, 'vtt')
+        self.assertEqual(cues, [
+            {'start': 1.0, 'end': 2.5, 'text': 'Hello'},
+            {'start': 3601.0, 'end': 3602.0, 'text': 'Bye'},
+        ])
+
+
+class SponsorBlockTests(unittest.TestCase):
+    def records(self, *segments, video_id='abc'):
+        return [{'videoID': video_id, 'segments': list(segments)}]
+
+    def test_keeps_selected_categories_and_removes_duplicates(self):
+        records = self.records(
+            {'segment': [1, 2], 'category': 'sponsor'},
+            {'segment': [1, 2], 'category': 'sponsor'},
+            {'segment': [3, 4], 'category': 'intro'},
+        )
+        segments = sponsorblock.parse_sponsor_segments(records, 'abc', ['sponsor'], 10)
+        self.assertEqual(segments, [{'start': 1.0, 'end': 2.0}])
+
+    def test_clamps_to_the_video_and_skips_mismatched_records(self):
+        records = self.records({'segment': [3, 20], 'category': 'intro'})
+        self.assertEqual(sponsorblock.parse_sponsor_segments(records, 'abc', ['intro'], 10)[0]['end'], 10)
+        self.assertEqual(sponsorblock.parse_sponsor_segments(records, 'other', ['intro'], 10), [])
+        stale = self.records({'segment': [1, 2], 'category': 'intro', 'videoDuration': 99})
+        self.assertEqual(sponsorblock.parse_sponsor_segments(stale, 'abc', ['intro'], 10), [])
+
+
+class SelectorTests(unittest.TestCase):
+    def test_builds_the_standard_expressions(self):
+        self.assertEqual(formats.selector('video', 1080), 'bv*[height<=?1080]+ba/b[height<=?1080]')
+        self.assertEqual(formats.selector('video', 720, exact_height=True), 'bv*[height=720]+ba/b[height=720]')
+        self.assertEqual(formats.selector('audio', 0, audio_codec='opus'), 'ba[acodec~="^(opus)"]/b[acodec~="^(opus)"]')
+
+    def test_pins_a_chosen_audio_track_with_the_standard_fallback(self):
+        self.assertEqual(formats.selector('audio', 0, audio_track='140'), '140/ba/b')
+        self.assertEqual(formats.selector('video', 720, exact_height=True, audio_track='251-drc'),
+                         'bv[height=720]+251-drc/bv*[height=720]+ba/b[height=720]')
+        self.assertEqual(formats.selector('audio', 0, audio_track='1]/b[x'), 'ba/b')
+
+    def test_lists_separate_audio_tracks_best_first(self):
+        catalog = [
+            dict(format_id='139', vcodec='none', acodec='mp4a.40.5', abr=48.7, asr=22050, audio_channels=2),
+            dict(format_id='18', vcodec='avc1', acodec='mp4a.40.2', tbr=500),
+            dict(format_id='233', vcodec='none', acodec=None),
+            dict(format_id='251', vcodec='none', acodec='opus', abr=128.9, asr=48000, audio_channels=2,
+                 language='en', filesize=1000),
+        ]
+        tracks = formats.audio_tracks(catalog, 60)
+        self.assertEqual([t['id'] for t in tracks], ['251', '139'])
+        self.assertEqual(tracks[0], dict(id='251', codec='opus', bitrate=129, sampleRate=48000, channels=2,
+                                         language='en', stableVolume=False, estimatedBytes=1000))
+        self.assertEqual(tracks[1]['codec'], 'aac')
+
+    def test_constrains_codecs(self):
+        expression = formats.selector('video', 0, video_codec='h264', audio_codec='aac')
+        self.assertIn('[vcodec~="^(avc1|h264)"]', expression)
+        self.assertIn('[acodec~="^(mp4a|aac)"]', expression)
+
+
+class SizeEstimateTests(unittest.TestCase):
+    def test_prefers_declared_sizes_then_bitrate(self):
+        self.assertEqual(formats.estimated_track_bytes({'filesize': 500}, 10), 500)
+        self.assertEqual(formats.estimated_track_bytes({'tbr': 8}, 10), 10_000)
+        self.assertIsNone(formats.estimated_track_bytes({}, 10))
+
+    def test_audio_from_a_combined_stream_ignores_video_bytes(self):
+        combined = {'vcodec': 'avc1', 'filesize': 9_999, 'abr': 16}
+        self.assertEqual(formats.estimated_track_bytes(combined, 10, audio_only=True), 20_000)
+
+
+class HostTests(unittest.TestCase):
+    def test_matches_only_real_subdomains(self):
+        self.assertTrue(urls.is_youtube_url('https://m.youtube.com/watch?v=x'))
+        self.assertFalse(urls.is_youtube_url('https://youtube.com.evil.test/watch?v=x'))
+        self.assertTrue(urls.domain_matches('old.reddit.com', ('reddit.com',)))
+        self.assertFalse(urls.domain_matches('notreddit.com', ('reddit.com',)))
+
+
+class UserErrorTests(unittest.TestCase):
+    # DownloadStore.recordFailure offers "Connect account" when it finds these phrases.
+    def test_account_errors_keep_the_phrases_the_app_recognizes(self):
+        login = social.user_error(Exception('Login required'), 'https://www.instagram.com/p/x')
+        self.assertIn('may require an authenticated session', login)
+        denied = social.user_error(Exception('HTTP Error 403: Forbidden'), 'https://www.reddit.com/r/x')
+        self.assertIn('denied access', denied)
+
+    def test_youtube_bot_check_says_what_to_do_in_the_app(self):
+        youtube = 'https://youtube.com/watch?v=x'
+        for apostrophe in "'\u2019":
+            error = Exception(f'[youtube] x: Sign in to confirm you{apostrophe}re not a bot. Use --cookies')
+            self.assertEqual(social.user_error(error, youtube), social.YOUTUBE_BOT_CHECK)
+        age = 'Sign in to confirm your age'
+        self.assertEqual(social.user_error(Exception(age), youtube), age)
+
+    def test_other_sites_keep_the_original_message(self):
+        self.assertEqual(social.user_error(Exception('Login required'), 'https://example.com/v'), 'Login required')
+
+
+class CookieTests(unittest.TestCase):
+    HEADER = '# Netscape HTTP Cookie File\n'
+
+    def jar(self, url, rows):
+        access = {'platform': 'reddit', 'cookies': self.HEADER + rows}
+        return [cookie.name for cookie in social.social_cookie_jar(url, access)]
+
+    def test_sends_saved_cookies_only_to_their_own_site(self):
+        rows = '.reddit.com\tTRUE\t/\tTRUE\t0\tsid\tv\n.google.com\tTRUE\t/\tTRUE\t0\tg\tx\n'
+        self.assertEqual(self.jar('https://www.reddit.com/r/x', rows), ['sid'])
+        self.assertEqual(self.jar('https://example.com/x', rows), [])
+        self.assertEqual(self.jar('http://www.reddit.com/r/x', rows), [])
+
+    def test_rejects_malformed_rows(self):
+        with self.assertRaises(ValueError):
+            self.jar('https://www.reddit.com/r/x', '.reddit.com\tTRUE\t/\tTRUE\t0\tbad name\tv\n')
+
+
+class GalleryTests(unittest.TestCase):
+    def test_accepts_the_short_links_apps_share(self):
+        for url in ('https://www.reddit.com/r/pics/s/abc456GHIJ', 'https://pin.it/AbCdEf123',
+                    'https://vm.tiktok.com/ZMabc123/', 'https://www.tiktok.com/t/ZTabc123/', 'https://flic.kr/p/2abcDE'):
+            self.assertIsNotNone(gallery.gallery_extractor(url), url)
+        # Profiles and feeds stay out, whatever the link looks like.
+        for url in ('https://www.reddit.com/r/pics/', 'https://www.tiktok.com/@someone'):
+            self.assertIsNone(gallery.gallery_extractor(url), url)
+
+    def test_names_images_by_their_contents(self):
+        self.assertEqual(gallery.image_extension(b'\xff\xd8\xff\xe0'), 'jpg')
+        self.assertEqual(gallery.image_extension(b'RIFF1234WEBPVP8 '), 'webp')
+        self.assertEqual(gallery.image_extension(b'0000ftypmif1avis'), 'avif')
+        self.assertEqual(gallery.image_extension(b'0000ftypheic'), 'heic')
+        self.assertIsNone(gallery.image_extension(b'0000ftypisom'))
+        self.assertIsNone(gallery.image_extension(b'<!doctype html>'))
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    """A local site whose routes fail on request, to exercise real yt-dlp and gallery downloads."""
+    SEGMENTS = [bytes([number]) * 50_000 for number in range(1, 5)]
+    VIDEO = random.Random(1).randbytes(1_024_000)
+    failing = {}
+    refusals = {}
+    # The largest range answered, as when YouTube refuses its usual request size.
+    largest = None
+    requests = []
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        path, _, query = self.path.partition('?')
+        piece = query.partition('range=')[2]
+        Site.requests.append((path, self.headers.get('Range') or piece or None))
+        if piece:
+            self.send_piece(*map(int, piece.split('-')))
+        else:
+            self.send_path(path)
+
+    def send_path(self, path):
+        if path in Site.failing:
+            return self.reply(Site.failing[path], b'')
+        # A signed link that stops working after a while, as YouTube's do.
+        if self.command == 'GET' and Site.refusals.get(path):
+            Site.refusals[path] -= 1
+            return self.reply(403, b'')
+        if path == '/video.m3u8':
+            parts = ''.join(f'#EXTINF:4,\n/{number}.ts\n' for number in range(4))
+            playlist = f'#EXTM3U\n#EXT-X-TARGETDURATION:4\n{parts}#EXT-X-ENDLIST\n'
+            return self.reply(200, playlist.encode(), 'application/vnd.apple.mpegurl')
+        if path.endswith('.ts'):
+            return self.reply(200, Site.SEGMENTS[int(path[1:-3])], 'video/mp2t')
+        if path.endswith('.jpg'):
+            return self.reply(200, b'\xff\xd8\xff' + path.encode() * 100, 'image/jpeg')
+        return self.send_video()
+
+    do_HEAD = do_GET
+
+    def send_piece(self, start, end):
+        if Site.failing.get(start):
+            return self.reply(Site.failing[start], b'')
+        return self.reply(200, Site.VIDEO[start:end + 1], 'video/mp4')
+
+    def send_video(self):
+        requested = self.headers.get('Range')
+        start, _, end = requested[6:].partition('-') if requested else ('0', '', '')
+        start, total = int(start), len(Site.VIDEO)
+        end = min(int(end or total), total - 1)
+        if Site.largest and end - start >= Site.largest:
+            return self.reply(403, b'')
+        self.send_response(206 if requested else 200)
+        self.send_header('Content-Type', 'video/mp4')
+        if requested:
+            self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+        self.send_header('Content-Length', str(end + 1 - start))
+        self.end_headers()
+        if self.command == 'GET':
+            self.wfile.write(Site.VIDEO[start:end + 1])
+
+    def reply(self, status, body, kind='text/plain'):
+        self.send_response(status)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if self.command == 'GET':
+            self.wfile.write(body)
+
+
+class TransferTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Site)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.base = f'http://127.0.0.1:{cls.server.server_port}'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        Site.failing, Site.refusals, Site.largest, Site.requests = {}, {}, None, []
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.events = []
+        # The waits themselves are tested separately.
+        patch = mock.patch.object(mawj_worker, 'retry_wait', lambda context, longest: lambda n: 0)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def download(self, path, kind='video', parallel=1):
+        request = dict(parallel=parallel, url=self.base + path, kind=kind, quality=0, options={}, socialAccess={},
+                       cache=str(self.folder / 'cache'), directory=str(self.folder / 'job'))
+        with mock.patch.object(native, 'context', lambda: None, create=True), \
+                mock.patch.object(native, 'report', lambda _, event: self.events.append(event), create=True):
+            return json.loads(mawj_worker.download(json.dumps(request)))
+
+    def saved(self, reply):
+        return Path(reply['plan']['tracks'][0]['url'].removeprefix('file://')).read_bytes()
+
+    def test_a_missing_piece_fails_and_retrying_continues_after_the_pieces_already_saved(self):
+        Site.failing = {'/2.ts': 404}
+        self.assertIn('missing from the site', self.download('/video.m3u8')['error'])
+        Site.failing, Site.requests = {}, []
+        self.assertEqual(self.saved(self.download('/video.m3u8')), b''.join(Site.SEGMENTS))
+        self.assertEqual({path for path, _ in Site.requests if path.endswith('.ts')}, {'/2.ts', '/3.ts'})
+
+    def test_explains_why_a_transfer_failed(self):
+        explain = mawj_worker._transfer_failure
+        self.assertIn('connection was lost', explain(['[download] Got error: timed out. Giving up after 10 retries']))
+        self.assertIn('free space', explain(['unable to write data: [Errno 28] No space left on device']))
+        self.assertIn('HTTP Error 403', explain(['[download] Got error: HTTP Error 403: Forbidden']))
+        self.assertEqual(explain(['Something else']), 'Something else')
+
+    def test_retrying_continues_a_partial_file(self):
+        reply = self.download('/video.mp4')
+        self.assertEqual(self.saved(reply), Site.VIDEO)
+        track = Path(reply['plan']['tracks'][0]['url'].removeprefix('file://'))
+        track.with_name(track.name + '.part').write_bytes(Site.VIDEO[:300_000])
+        track.unlink()
+        Site.requests = []
+        self.assertEqual(self.saved(self.download('/video.mp4')), Site.VIDEO)
+        self.assertIn(('/video.mp4', 'bytes=300000-'), Site.requests)
+
+    def download_with_expiring_links(self, refusals, sizes=(None,)):
+        """Downloads /video.mp4 through a site that signs a new link at each check, some of them refused."""
+        checks = []
+
+        def extract_info(ydl, url, download=True):
+            number = len(checks)
+            checks.append(ydl)
+            path = f'/signed-{number}.mp4'
+            Site.refusals[path] = refusals[number] if number < len(refusals) else 0
+            info = dict(id='video', title='Video', ext='mp4', format_id='18', url=self.base + path, vcodec='avc1',
+                        acodec='mp4a', height=360, filesize=sizes[number % len(sizes)], extractor='test',
+                        extractor_key='Test', webpage_url=url)
+            return ydl.process_ie_result(info, download=False)
+
+        with mock.patch.object(mawj_worker.yt_dlp.YoutubeDL, 'extract_info', extract_info):
+            reply = self.download('/video.mp4')
+        # New links from a session that was refused would be refused too.
+        self.assertEqual(len({id(ydl) for ydl in checks}), len(checks))
+        return reply, len(checks)
+
+    def test_a_refused_link_is_replaced_and_the_download_continues(self):
+        first, _ = self.download_with_expiring_links([])
+        track = Path(first['plan']['tracks'][0]['url'].removeprefix('file://'))
+        track.with_name(track.name + '.part').write_bytes(Site.VIDEO[:300_000])
+        track.unlink()
+        Site.requests = []
+        reply, checks = self.download_with_expiring_links([99, 99])
+        self.assertEqual(self.saved(reply), Site.VIDEO)
+        self.assertEqual(checks, 3)
+        self.assertEqual(Site.requests[-1], ('/signed-2.mp4', 'bytes=300000-'))
+
+    def test_gives_up_when_every_link_is_refused(self):
+        reply, checks = self.download_with_expiring_links([99] * 20)
+        self.assertIn('HTTP Error 403', reply['error'])
+        self.assertIn('Retry to continue', reply['error'])
+        self.assertEqual(checks, 1 + mawj_worker.LINK_REFRESHES)
+
+    def test_a_new_link_to_a_different_file_is_not_used(self):
+        reply, checks = self.download_with_expiring_links([99], sizes=(100, 200))
+        self.assertIn('HTTP Error 403', reply['error'])
+        self.assertEqual(checks, 2)
+
+    def download_from_youtube(self, parallel):
+        def extract_info(ydl, url, download=True):
+            info = dict(id='video', title='Video', ext='mp4', format_id='18', url=self.base + '/video.mp4', height=360,
+                        vcodec='avc1', acodec='mp4a', filesize=len(Site.VIDEO), extractor='test', extractor_key='Test',
+                        webpage_url=url, downloader_options={'http_chunk_size': 400_000})
+            return ydl.process_ie_result(info, download=False)
+
+        Site.requests, self.events = [], []
+        with mock.patch.object(mawj_worker.yt_dlp.YoutubeDL, 'extract_info', extract_info), \
+                mock.patch.object(mawj_worker, 'is_youtube_media', lambda _: True), \
+                mock.patch.object(mawj_worker, 'PIECE_SIZE', 100_000):
+            return self.download('/watch', parallel=parallel)
+
+    def test_downloads_pieces_in_parallel(self):
+        self.assertEqual(self.saved(self.download_from_youtube(4)), Site.VIDEO)
+        self.assertEqual(len(Site.requests), 11)
+        progress = [event for event in map(json.loads, self.events) if event['type'] == 'progress']
+        self.assertEqual({event['total'] for event in progress}, {len(Site.VIDEO)})
+        self.assertEqual(progress[-1]['bytes'], len(Site.VIDEO))
+
+    def test_a_download_can_stop_and_continue_with_or_without_parallel_pieces(self):
+        for first, second in ((4, 4), (4, 1), (1, 4)):
+            with self.subTest(first=first, second=second):
+                # Parallel stops at the piece from 500,000 bytes; one at a time stops at the third request.
+                Site.failing = {500_000: 404} if first > 1 else {}
+                if first > 1:
+                    self.assertIn('error', self.download_from_youtube(first))
+                else:
+                    track = Path(self.download_from_youtube(first)['plan']['tracks'][0]['url'].removeprefix('file://'))
+                    track.rename(track.with_name(track.name + '.part'))
+                    with open(track.with_name(track.name + '.part'), 'r+b') as partial:
+                        partial.truncate(345_678)
+                    # Records left by an earlier parallel attempt no longer match the partial file.
+                    track.with_name(track.name + '.ytdl').write_text(
+                        '{"downloader": {"current_fragment": {"index": 2}, "extra_state": {}}}')
+                    track.with_name(track.name + '.part-Frag3.part').write_bytes(b'stale')
+                Site.failing = {}
+                self.assertEqual(self.saved(self.download_from_youtube(second)), Site.VIDEO)
+                self.assertNotIn(Site.requests[0][1], ('0-99999', 'bytes=0-'))
+                for file in (self.folder / 'job').iterdir():
+                    file.unlink()
+
+    def test_a_site_that_refuses_large_requests_gets_smaller_ones(self):
+        Site.largest = 100_000
+        self.assertEqual(self.saved(self.download_from_youtube(1)), Site.VIDEO)
+
+    def test_a_different_file_never_continues_an_older_partial_one(self):
+        first = dict(format_id='137', height=1080, ext='mp4', filesize=100)
+        self.assertEqual(mawj_worker._track_filename('/d', 0, first), mawj_worker._track_filename('/d', 0, first))
+        self.assertNotEqual(mawj_worker._track_filename('/d', 0, first),
+                            mawj_worker._track_filename('/d', 0, first | dict(filesize=200)))
+
+    def test_retrying_a_gallery_keeps_the_images_already_saved(self):
+        import requests
+
+        def catalog(*_, **__):
+            session = requests.Session()
+            files = [dict(url=f'{self.base}/{name}.jpg?signature={len(Site.requests)}', session=session,
+                          headers={}) for name in 'abc']
+            return dict(files=files, sessions=[session], title='Post', author='', skippedVideos=0)
+
+        with mock.patch.object(gallery, 'gallery_catalog', catalog):
+            Site.failing = {'/b.jpg': 503}
+            self.assertIn('error', self.download('/post', 'images'))
+            Site.failing, Site.requests = {}, []
+            plan = self.download('/post', 'images')['plan']
+        self.assertEqual([path for path, _ in Site.requests], ['/b.jpg', '/c.jpg'])
+        names = [file['filename'] for file in plan['galleryFiles']]
+        self.assertEqual(names, ['001.jpg', '002.jpg', '003.jpg'])
+        self.assertEqual(sorted(file.name for file in (self.folder / 'job/gallery').iterdir()), names)
+
+
+class RetryWaitTests(unittest.TestCase):
+    def test_waits_longer_each_time_up_to_a_limit(self):
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(runtime.time, 'monotonic', lambda: clock[0]), \
+                mock.patch.object(runtime.time, 'sleep', sleep):
+            waits = []
+            for attempt in range(6):
+                before = clock[0]
+                self.assertEqual(runtime.retry_wait(None, 8)(n=attempt), 0)
+                waits.append(round(clock[0] - before, 3))
+        self.assertEqual(waits, [0.5, 1, 2, 4, 8, 8])
+
+    def test_cancelling_ends_a_wait(self):
+        with mock.patch.object(native, 'checkpoint', lambda context=None: True), \
+                self.assertRaises(runtime.DownloadCancelled):
+            runtime.retry_wait(None, 8)(n=9)
+
+
+if __name__ == '__main__':
+    unittest.main()

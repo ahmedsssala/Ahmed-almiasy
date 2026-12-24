@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "Mawj";
+"NSFaceIDUsageDescription" = "Use Face ID to unlock Mawj and verify your identity when resetting your app PIN.";
+"NSPhotoLibraryAddUsageDescription" = "Save photos or videos to your photo library when you choose Save from the share sheet.";
+"NSLocalNetworkUsageDescription" = "Download media from links on your local network.";

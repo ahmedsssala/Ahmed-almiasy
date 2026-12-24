@@ -1,0 +1,88 @@
+"""Cancellation, event reporting and log capture shared by every worker operation."""
+import json
+import re
+import time
+
+try:
+    import mawj_native
+except ImportError:  # Allows host-side integration tests.
+    mawj_native = None
+
+
+NO_INFO = 'yt-dlp did not return media information for this link.'
+
+
+class DownloadCancelled(BaseException):
+    """Leave upstream retry loops immediately without changing downloader code."""
+
+
+def check_cancelled(context=None):
+    if mawj_native and mawj_native.cancelled(context):
+        raise DownloadCancelled()
+
+
+def checkpoint(context):
+    """Like check_cancelled, but also waits here while the download is paused."""
+    if mawj_native and mawj_native.checkpoint(context):
+        raise DownloadCancelled()
+
+
+def retry_wait(context, longest):
+    """A yt-dlp retry_sleep_functions entry. Waits 0.5, 1, 2… seconds, up to `longest`, so a short network
+    drop doesn't use up every retry at once. It waits here, rather than in yt-dlp, so Cancel still works."""
+    def wait(n):
+        deadline = time.monotonic() + min(longest, 0.5 * 2 ** min(n, 10))
+        checkpoint(context)
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.1, remaining))
+            checkpoint(context)
+        return 0
+    return wait
+
+
+def native_context():
+    return mawj_native.context() if mawj_native else None
+
+
+def safe_message(message):
+    # Upstream warnings may contain signed URLs; never forward those to the UI.
+    return re.sub(r'https?://[^\s<>]+', '[link]', str(message)).removeprefix('ERROR: ').replace('\r', '').strip()[:1200]
+
+
+def report(context, event):
+    if mawj_native:
+        mawj_native.report(context, json.dumps(event, allow_nan=False))
+
+
+class QuietLogger:
+    """yt-dlp logger that keeps a few sanitized messages and polls for cancellation."""
+
+    def __init__(self, context=None):
+        self.context = context
+        self.warnings = []
+        self.errors = []
+
+    def debug(self, message):
+        check_cancelled(self.context)
+
+    def warning(self, message):
+        check_cancelled(self.context)
+        if re.match(r'^\[youtube\]\s+No supported JavaScript runtime could be found\.', str(message), re.I):
+            return
+        message = safe_message(message)
+        if message not in self.warnings and len(self.warnings) < 4:
+            self.warnings.append(message)
+
+    def error(self, message):
+        check_cancelled(self.context)
+        message = safe_message(message)
+        if message and message not in self.errors and len(self.errors) < 4:
+            self.errors.append(message)
+
+
+def require_info(info, logger):
+    if isinstance(info, dict):
+        return info
+    if logger.errors:
+        raise ValueError(logger.errors[-1])
+    raise ValueError(NO_INFO)
