@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     env:
       MAWJ_VARIANT: modern
@@ -27,6 +27,7 @@ jobs:
           persist-credentials: false
       - name: Select Xcode 26
         run: |
+          echo "Host architecture: $(uname -m)"
           echo "Available Xcode installations:"
           ls -d /Applications/Xcode*.app
           if [ -d /Applications/Xcode_26.6.app ]; then
